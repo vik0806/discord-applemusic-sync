@@ -554,7 +554,7 @@ async def main():
                     update_args = dict(
                         activity_type=ActivityType.LISTENING,
                         status_display_type=StatusDisplayType.STATE,
-                        state=line[:128],
+                        state=(line if len(line) >= 2 else line + " ")[:128],
                         details=f"{title} — {artist}"[:128],
                         large_text=album[:128] if album else artist[:128],
                     )
