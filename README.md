@@ -1,7 +1,18 @@
 # discord-applemusic-sync
-A discord rich presence updater that updates your status to the current song lyrics only works on apple music
 
+Discord rich presence updater for Apple Music lyrics.
 
-So basicly installed python -3.12 and like yea installed some librarys or smt i forgot (ask chatgpt) make an discord app and copy client id of it and paste it in .env and add any words to filter sepertated by commas like this:
+## Setup
+1. Install Python 3.12.
+2. Ask ChatGPT what libraries you need and install them.
+3. Create a Discord application and copy the Client ID.
+4. Put your Client ID in `.env`.
 
-hello,hi,whoops
+```env
+CLIENT_ID=your_client_id_here
+FILTER_WORDS=hello,hi,whoops
+```
+
+## Notes
+- Apple Music only
+- Filter words are separated by commas
