@@ -152,7 +152,7 @@ def run_tray():
 def filter_lyrics(text: str) -> str:
     for word in FILTERED_WORDS:
         pattern = re.compile(r'\b' + re.escape(word) + r'\b', re.IGNORECASE)
-        text = pattern.sub("ni###", text)
+        text = pattern.sub("fella", text)
     return text
 
 
