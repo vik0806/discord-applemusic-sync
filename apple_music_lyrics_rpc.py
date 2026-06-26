@@ -34,14 +34,28 @@ RPC_UPDATE_INTERVAL = 2
 
 _raw_filtered  = os.getenv("FILTERED_WORDS", "")
 FILTERED_WORDS = [w.strip() for w in _raw_filtered.split(",") if w.strip()]
+FILTER_PATTERNS = [
+    re.compile(r"\b" + re.escape(word) + r"\b", re.IGNORECASE)
+    for word in FILTERED_WORDS
+]
+LRC_LINE_PATTERN = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
+
+HTTP = requests.Session()
+HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4))
+HTTP.mount("http://",  requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4))
 
 # Global state
 current_song   = "Nothing playing"
 current_lyric  = ""
+current_track_key = None
 stop_event     = threading.Event()
 tray_icon      = None
 console_visible = False
-
+refresh_requested = threading.Event()
+reconnect_requested = threading.Event()
+manual_lyrics_overrides: dict[str, list] = {}
+manual_lyrics_raw: dict[str, str] = {}
+manual_lyrics_lock = threading.Lock()
 
 # ──────────────────────────────────────────────
 #  CONSOLE TOGGLE
@@ -82,7 +96,7 @@ def create_default_icon() -> Image.Image:
 
 def fetch_icon_from_url(url: str) -> Image.Image | None:
     try:
-        r = requests.get(url, timeout=5)
+        r = HTTP.get(url, timeout=5)
         if r.status_code == 200:
             img  = Image.open(BytesIO(r.content)).convert("RGBA")
             img  = img.resize((64, 64), Image.LANCZOS)
@@ -125,7 +139,16 @@ def build_tray_menu():
             None,
             enabled=False,
         ),
+        pystray.MenuItem(
+            lambda text: "Manual lyrics: On" if has_manual_lyrics_for_current_track() else "Manual lyrics: Off",
+            None,
+            enabled=False,
+        ),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Refresh", on_refresh),
+        pystray.MenuItem("Use Manual Lyrics (Paste)", on_use_manual_lyrics),
+        pystray.MenuItem("Clear Manual Lyrics", on_clear_manual_lyrics),
+        pystray.MenuItem("Reconnect Discord", on_reconnect),
         pystray.MenuItem(
             lambda text: "Hide Console" if console_visible else "Show Console",
             toggle_console,
@@ -134,6 +157,130 @@ def build_tray_menu():
         pystray.MenuItem("Quit", on_quit),
     )
 
+def on_refresh(icon, item):
+    global current_lyric
+    print("[Tray] Manual refresh requested.")
+    current_lyric = "Refreshing..."
+    refresh_requested.set()
+    refresh_tray_menu()
+
+def on_reconnect(icon, item):
+    print("[Tray] Discord reconnection requested.")
+    reconnect_requested.set()
+
+
+def has_manual_lyrics_for_current_track() -> bool:
+    global current_track_key
+    if not current_track_key:
+        return False
+    with manual_lyrics_lock:
+        return current_track_key in manual_lyrics_overrides
+
+
+def parse_manual_lyrics_text(text: str) -> list:
+    parsed = parse_lrc(text)
+    if parsed:
+        return parsed
+
+    # Fallback for plain text lyrics without timestamps.
+    plain_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not plain_lines:
+        return []
+    return [(idx * 4.0, line) for idx, line in enumerate(plain_lines)]
+
+
+def prompt_manual_lyrics(track_label: str, initial_text: str = "") -> str | None:
+    try:
+        import tkinter as tk
+    except Exception as e:
+        print(f"[Manual] Could not open lyrics prompt: {e}")
+        return None
+
+    result = {"text": None}
+    root = tk.Tk()
+    root.title("Manual Lyrics")
+    root.geometry("760x520")
+    root.attributes("-topmost", True)
+
+    header = tk.Label(
+        root,
+        text=(
+            f"Paste lyrics for: {track_label}\n"
+            "Use synced LRC if possible ([mm:ss.xx] line). Plain text is also accepted."
+        ),
+        justify="left",
+        anchor="w",
+    )
+    header.pack(fill="x", padx=12, pady=(10, 6))
+
+    text_box = tk.Text(root, wrap="word")
+    text_box.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+    if initial_text:
+        text_box.insert("1.0", initial_text)
+    text_box.focus_set()
+
+    buttons = tk.Frame(root)
+    buttons.pack(fill="x", padx=12, pady=(0, 12))
+
+    def _save_and_close():
+        result["text"] = text_box.get("1.0", "end-1c")
+        root.destroy()
+
+    def _cancel():
+        root.destroy()
+
+    tk.Button(buttons, text="Save", command=_save_and_close).pack(side="right")
+    tk.Button(buttons, text="Cancel", command=_cancel).pack(side="right", padx=(0, 8))
+
+    root.protocol("WM_DELETE_WINDOW", _cancel)
+    root.mainloop()
+    return result["text"]
+
+
+def on_use_manual_lyrics(icon, item):
+    global current_track_key, current_song
+    if not current_track_key:
+        print("[Manual] No active song. Start playback first.")
+        return
+
+    with manual_lyrics_lock:
+        existing_text = manual_lyrics_raw.get(current_track_key, "")
+
+    pasted = prompt_manual_lyrics(current_song, initial_text=existing_text)
+    if pasted is None:
+        print("[Manual] Paste cancelled.")
+        return
+
+    parsed = parse_manual_lyrics_text(pasted)
+    if not parsed:
+        print("[Manual] No valid lyrics were provided.")
+        return
+
+    with manual_lyrics_lock:
+        manual_lyrics_overrides[current_track_key] = parsed
+        manual_lyrics_raw[current_track_key] = pasted
+    print(f"[Manual] Loaded {len(parsed)} manual lyric lines for current song.")
+    refresh_tray_menu()
+
+
+def on_clear_manual_lyrics(icon, item):
+    global current_track_key
+    if not current_track_key:
+        print("[Manual] No active song.")
+        return
+
+    removed = False
+    with manual_lyrics_lock:
+        if current_track_key in manual_lyrics_overrides:
+            manual_lyrics_overrides.pop(current_track_key, None)
+            manual_lyrics_raw.pop(current_track_key, None)
+            removed = True
+
+    if removed:
+        print("[Manual] Cleared manual lyrics for current song.")
+    else:
+        print("[Manual] No manual lyrics set for current song.")
+    refresh_tray_menu()
 
 def run_tray():
     global tray_icon
@@ -150,8 +297,7 @@ def run_tray():
 #  PROFANITY FILTER
 # ──────────────────────────────────────────────
 def filter_lyrics(text: str) -> str:
-    for word in FILTERED_WORDS:
-        pattern = re.compile(r'\b' + re.escape(word) + r'\b', re.IGNORECASE)
+    for pattern in FILTER_PATTERNS:
         text = pattern.sub("fella", text)
     return text
 
@@ -161,9 +307,8 @@ def filter_lyrics(text: str) -> str:
 # ──────────────────────────────────────────────
 def parse_lrc(lrc_text: str) -> list:
     lines   = []
-    pattern = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
     for line in lrc_text.splitlines():
-        match = pattern.match(line.strip())
+        match = LRC_LINE_PATTERN.match(line.strip())
         if match:
             mins = int(match.group(1))
             secs = float(match.group(2))
@@ -176,13 +321,19 @@ def parse_lrc(lrc_text: str) -> list:
 
 
 def get_current_lyric(lyrics: list, position_sec: float) -> str:
-    current = "♪"
-    for ts, text in lyrics:
+    # Binary search keeps behavior identical while reducing per-poll work.
+    lo = 0
+    hi = len(lyrics) - 1
+    best = "♪"
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        ts, text = lyrics[mid]
         if position_sec >= ts:
-            current = text
+            best = text
+            lo = mid + 1
         else:
-            break
-    return current
+            hi = mid - 1
+    return best
 
 
 # ──────────────────────────────────────────────
@@ -191,7 +342,7 @@ def get_current_lyric(lyrics: list, position_sec: float) -> str:
 def get_album_art_url_itunes(title: str, artist: str) -> str | None:
     """Primary source: iTunes Search API."""
     try:
-        r = requests.get(
+        r = HTTP.get(
             "https://itunes.apple.com/search",
             params={
                 "term":   f"{title} {artist}",
@@ -216,7 +367,7 @@ def get_album_art_url_musicbrainz(title: str, artist: str) -> str | None:
     """Fallback source: MusicBrainz search → Cover Art Archive."""
     try:
         # Step 1: find the release MBID on MusicBrainz
-        search_r = requests.get(
+        search_r = HTTP.get(
             "https://musicbrainz.org/ws/2/recording/",
             params={
                 "query":  f'recording:"{title}" AND artist:"{artist}"',
@@ -241,7 +392,7 @@ def get_album_art_url_musicbrainz(title: str, artist: str) -> str | None:
             return None
 
         # Step 2: ask Cover Art Archive for the front image
-        caa_r = requests.get(
+        caa_r = HTTP.get(
             f"https://coverartarchive.org/release/{mbid}/front",
             timeout=6,
             allow_redirects=True,
@@ -318,16 +469,13 @@ async def get_media_info():
 # ──────────────────────────────────────────────
 #  LYRICS CACHE
 # ──────────────────────────────────────────────
-# ──────────────────────────────────────────────
-#  LYRICS CACHE
-# ──────────────────────────────────────────────
 class LyricCache:
     def __init__(self):
         self._key       = None
         self._lyrics    = []
         self._no_lyrics = set()
 
-    def fetch(self, title: str, artist: str) -> list:
+    def fetch(self, title: str, artist: str, cancel: threading.Event) -> list:
         key = f"{artist.lower()}|||{title.lower()}"
         if key in self._no_lyrics:
             return []
@@ -337,96 +485,101 @@ class LyricCache:
         print(f"[Lyrics] Searching: {artist} — {title}")
 
         # ── 1. lrclib /api/get (validated exact match) ─────────────────
-        try:
-            r = requests.get(
-                "https://lrclib.net/api/get",
-                params={"artist_name": artist, "track_name": title},
-                timeout=6,
-            )
-            if r.status_code == 200:
-                data = r.json()
+        if not cancel.is_set():
+            try:
+                r = HTTP.get(
+                    "https://lrclib.net/api/get",
+                    params={"artist_name": artist, "track_name": title},
+                    timeout=6,
+                )
+                if r.status_code == 200:
+                    data = r.json()
 
-                returned_title  = data.get("trackName",  "").strip().lower()
-                returned_artist = data.get("artistName", "").strip().lower()
-                title_ok  = returned_title  == title.strip().lower()
-                artist_ok = returned_artist == artist.strip().lower()
-
-                if title_ok and artist_ok:
-                    lrc = data.get("syncedLyrics") or ""
-                    if lrc:
-                        parsed = parse_lrc(lrc)
-                        if parsed:
-                            print(f"[Lyrics] Got {len(parsed)} lines via lrclib.net.")
-                            self._key, self._lyrics = key, parsed
-                            return parsed
-                else:
-                    print(
-                        f"[Lyrics] lrclib returned wrong track: "
-                        f'"{returned_artist} — {returned_title}" '
-                        f"(expected: {artist} — {title}). Skipping."
-                    )
-        except Exception as e:
-            print(f"[Lyrics] lrclib error: {e}")
-
-        # ── 2. lrclib /api/search (pick best exact match) ──────────────
-        try:
-            r = requests.get(
-                "https://lrclib.net/api/search",
-                params={"q": f"{artist} {title}"},
-                timeout=6,
-            )
-            if r.status_code == 200:
-                results = r.json()
-                for item in results:
-                    returned_title  = item.get("trackName",  "").strip().lower()
-                    returned_artist = item.get("artistName", "").strip().lower()
+                    returned_title  = data.get("trackName",  "").strip().lower()
+                    returned_artist = data.get("artistName", "").strip().lower()
                     title_ok  = returned_title  == title.strip().lower()
                     artist_ok = returned_artist == artist.strip().lower()
+
                     if title_ok and artist_ok:
-                        lrc = item.get("syncedLyrics") or ""
+                        lrc = data.get("syncedLyrics") or ""
                         if lrc:
                             parsed = parse_lrc(lrc)
                             if parsed:
-                                print(f"[Lyrics] Got {len(parsed)} lines via lrclib.net/search.")
+                                print(f"[Lyrics] Got {len(parsed)} lines via lrclib.net.")
                                 self._key, self._lyrics = key, parsed
                                 return parsed
-                print("[Lyrics] lrclib search: no exact match found.")
-        except Exception as e:
-            print(f"[Lyrics] lrclib search error: {e}")
+                    else:
+                        print(
+                            f"[Lyrics] lrclib returned wrong track: "
+                            f'"{returned_artist} — {returned_title}" '
+                            f"(expected: {artist} — {title}). Skipping."
+                        )
+            except Exception as e:
+                print(f"[Lyrics] lrclib error: {e}")
+
+        # ── 2. lrclib /api/search (pick best exact match) ──────────────
+        if not cancel.is_set():
+            try:
+                r = HTTP.get(
+                    "https://lrclib.net/api/search",
+                    params={"q": f"{artist} {title}"},
+                    timeout=6,
+                )
+                if r.status_code == 200:
+                    results = r.json()
+                    for item in results:
+                        returned_title  = item.get("trackName",  "").strip().lower()
+                        returned_artist = item.get("artistName", "").strip().lower()
+                        title_ok  = returned_title  == title.strip().lower()
+                        artist_ok = returned_artist == artist.strip().lower()
+                        if title_ok and artist_ok:
+                            lrc = item.get("syncedLyrics") or ""
+                            if lrc:
+                                parsed = parse_lrc(lrc)
+                                if parsed:
+                                    print(f"[Lyrics] Got {len(parsed)} lines via lrclib.net/search.")
+                                    self._key, self._lyrics = key, parsed
+                                    return parsed
+                    print("[Lyrics] lrclib search: no exact match found.")
+            except Exception as e:
+                print(f"[Lyrics] lrclib search error: {e}")
 
         # ── 3. syncedlyrics (tag-based, last-resort general search) ────
-        try:
-            lrc = syncedlyrics.search(
-                f"[ar:{artist}] [ti:{title}]",
-                synced_only=True,
-            )
-            if lrc:
-                parsed = parse_lrc(lrc)
-                if parsed:
-                    print(f"[Lyrics] Got {len(parsed)} lines via syncedlyrics.")
-                    self._key, self._lyrics = key, parsed
-                    return parsed
-        except Exception as e:
-            print(f"[Lyrics] syncedlyrics error: {e}")
+        if not cancel.is_set():
+            try:
+                lrc = syncedlyrics.search(
+                    f"[ar:{artist}] [ti:{title}]",
+                    synced_only=True,
+                )
+                if lrc:
+                    parsed = parse_lrc(lrc)
+                    if parsed:
+                        print(f"[Lyrics] Got {len(parsed)} lines via syncedlyrics.")
+                        self._key, self._lyrics = key, parsed
+                        return parsed
+            except Exception as e:
+                print(f"[Lyrics] syncedlyrics error: {e}")
 
         # ── 4. NetEase Cloud Music ──────────────────────────────────────
-        # Large catalog, great for hip-hop/pop/international tracks.
-        # No validation possible since it returns raw LRC only,
-        # but it's the last resort so a close match is acceptable.
-        try:
-            lrc = syncedlyrics.search(
-                f"{title} {artist}",
-                providers=["NetEase"],
-                synced_only=True,
-            )
-            if lrc:
-                parsed = parse_lrc(lrc)
-                if parsed:
-                    print(f"[Lyrics] Got {len(parsed)} lines via NetEase.")
-                    self._key, self._lyrics = key, parsed
-                    return parsed
-        except Exception as e:
-            print(f"[Lyrics] NetEase error: {e}")
+        if not cancel.is_set():
+            try:
+                lrc = syncedlyrics.search(
+                    f"{title} {artist}",
+                    providers=["NetEase"],
+                    synced_only=True,
+                )
+                if lrc:
+                    parsed = parse_lrc(lrc)
+                    if parsed:
+                        print(f"[Lyrics] Got {len(parsed)} lines via NetEase.")
+                        self._key, self._lyrics = key, parsed
+                        return parsed
+            except Exception as e:
+                print(f"[Lyrics] NetEase error: {e}")
+
+        if cancel.is_set():
+            print("[Lyrics] Search cancelled (song changed).")
+            return []
 
         print("[Lyrics] No synced lyrics found.")
         self._no_lyrics.add(key)
@@ -436,18 +589,25 @@ class LyricCache:
 # ──────────────────────────────────────────────
 class ArtCache:
     def __init__(self):
-        self._key = None
-        self._url = None
+        self._key    = None
+        self._url    = None
+        self._no_art: set = set()
 
     def fetch(self, title: str, artist: str) -> str | None:
         key = f"{artist.lower()}|||{title.lower()}"
         if key == self._key:
             return self._url
+        if key in self._no_art:
+            return None
         print(f"[Art] Fetching album art for: {artist} — {title}")
-        url       = get_album_art_url(title, artist)
-        self._key = key
-        self._url = url
-        print(f"[Art] {'Got album art.' if url else 'No album art found.'}")
+        url = get_album_art_url(title, artist)
+        if url:
+            self._key = key
+            self._url = url
+            print("[Art] Got album art.")
+        else:
+            self._no_art.add(key)
+            print("[Art] No album art found.")
         return url
 
 
@@ -465,7 +625,7 @@ def refresh_tray_menu():
 
         
 async def main():
-    global current_song, current_lyric
+    global current_song, current_lyric, current_track_key
 
     print("=" * 50)
     print("  Apple Music Lyrics → Discord RPC")
@@ -488,16 +648,66 @@ async def main():
     last_line    = None
     last_art_url = None
 
+    # Background fetch tasks — never block the main loop
+    lyrics_task:   asyncio.Task | None = None
+    art_task:      asyncio.Task | None = None
+    lyrics_cancel  = threading.Event()
+    current_lyrics: list     = []
+    current_art:    str | None = None
+
+    def _cancel_pending():
+        nonlocal lyrics_task, art_task, lyrics_cancel, current_lyrics, current_art
+        lyrics_cancel.set()
+        if lyrics_task and not lyrics_task.done():
+            lyrics_task.cancel()
+        if art_task and not art_task.done():
+            art_task.cancel()
+        lyrics_task   = None
+        art_task      = None
+        current_lyrics = []
+        current_art    = None
+
     try:
         while not stop_event.is_set():
             info = await get_media_info()
+            if refresh_requested.is_set():
+                print("[Refresh] Clearing caches and reloading current track.")
+                _cancel_pending()
+                lyrics_cancel = threading.Event()
+                lyrics_cache._key = None
+                lyrics_cache._lyrics = []
+                lyrics_cache._no_lyrics.clear()
+                art_cache._key = None
+                art_cache._url = None
+                art_cache._no_art.clear()
+                last_key = None
+                last_line = None
+                last_art_url = None
+                refresh_requested.clear()
 
+            if reconnect_requested.is_set():
+                print("[Discord] Reconnecting...")
+                try:
+                    await rpc.close()
+                except Exception:
+                    pass
+                rpc = AioPresence(CLIENT_ID)
+                try:
+                    await rpc.connect()
+                    print("[Discord] Reconnected!")
+                except Exception as e:
+                    print(f"[Discord] Reconnection failed: {e}")
+                reconnect_requested.clear()
+                            
             # ── nothing playing ───────────────────────────────────────
             if not info or not info["title"]:
                 if last_key:
                     print("[Media] Nothing playing.")
+                    _cancel_pending()
+                    lyrics_cancel = threading.Event()
                     await rpc.clear()
                     last_key      = None
+                    current_track_key = None
                     last_line     = None
                     last_art_url  = None
                     current_song  = "Nothing playing"
@@ -513,18 +723,50 @@ async def main():
             position = info["position_sec"]
             playing  = info["is_playing"]
             key      = f"{artist}|||{title}"
+            current_track_key = key
 
             # ── song changed ──────────────────────────────────────────
             if key != last_key:
                 print(f"\n[Media] Now: {artist} — {title}  (pos={position:.1f}s)")
+                # cancel any in-flight search for the previous song
+                _cancel_pending()
+                lyrics_cancel = threading.Event()
                 last_key     = key
                 last_updated = 0
                 last_line    = None
                 current_song = f"{title} — {artist}"
                 refresh_tray_menu()
+                # kick off background fetches — loop never blocks on these
+                _c = lyrics_cancel
+                lyrics_task = asyncio.create_task(
+                    asyncio.to_thread(lyrics_cache.fetch, title, artist, _c)
+                )
+                art_task = asyncio.create_task(
+                    asyncio.to_thread(art_cache.fetch, title, artist)
+                )
 
-            lyrics  = lyrics_cache.fetch(title, artist)
-            art_url = art_cache.fetch(title, artist)
+            # ── harvest completed fetch results ───────────────────────
+            if lyrics_task is not None and lyrics_task.done():
+                try:
+                    current_lyrics = lyrics_task.result() or []
+                except Exception:
+                    current_lyrics = []
+                lyrics_task = None
+
+            if art_task is not None and art_task.done():
+                try:
+                    current_art = art_task.result()
+                except Exception:
+                    current_art = None
+                art_task = None
+
+            lyrics  = current_lyrics
+            art_url = current_art
+
+            with manual_lyrics_lock:
+                manual_override = manual_lyrics_overrides.get(key)
+            if manual_override:
+                lyrics = manual_override
 
             # ── update tray icon if art changed ───────────────────────
             if art_url != last_art_url:
@@ -542,14 +784,14 @@ async def main():
             elif not playing:
                 line = f"⏸ by {artist}"
             else:
-                line = f"by {artist}"
+                line = f"{artist}"
 
             current_lyric = line
             refresh_tray_menu()
 
             # ── push to Discord RPC ───────────────────────────────────
             now = time.time()
-            if now - last_updated >= RPC_UPDATE_INTERVAL or last_line is None:
+            if now - last_updated >= RPC_UPDATE_INTERVAL or last_line is None or line != last_line:
                 try:
                     update_args = dict(
                         activity_type=ActivityType.LISTENING,
@@ -573,6 +815,7 @@ async def main():
     except KeyboardInterrupt:
         print("\n[Stopped]")
     finally:
+        _cancel_pending()
         try:
             await rpc.clear()
             await rpc.close()
@@ -586,6 +829,13 @@ async def main():
 #  ENTRY POINT
 # ──────────────────────────────────────────────
 if __name__ == "__main__":
+    # Run at below-normal priority so games aren't impacted
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+    ctypes.windll.kernel32.SetPriorityClass(
+        ctypes.windll.kernel32.GetCurrentProcess(),
+        BELOW_NORMAL_PRIORITY_CLASS,
+    )
+
     # Hide console on startup
     hide_console()
 
